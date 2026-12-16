@@ -18,6 +18,7 @@ import Invalid from "./components/Invalid";
 import RefundPolicy from "./components/RefundPolicy";
 import PrivacyPolicy from "./components/PrivacyPolicy";
 import Partner from "./components/Partner";
+import ImportExportIndia from "./components/ImportExportIndia";
 import React from "react";
 import { StoreProvider, useStore } from "./Store";
 import {
@@ -93,6 +94,11 @@ function AppContent() {
         <Route
           path="/team/report-requests"
           element={<ReportRequestsDashboard />}
+        />
+            
+        <Route
+          path="/imports-exports-india"
+          element={<ImportExportIndia />}
         />
 
         <Route
