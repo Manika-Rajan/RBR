@@ -23,3 +23,19 @@ main.rbr-trade{padding-top:12px;--rbr-blue:#2865e9}
 .rbr-trade .rbr-trade-purchase .rbr-trade-primary,.rbr-trade .rbr-trade-purchase .rbr-trade-outline{height:46px;width:100%;margin:0;line-height:1.2}
 .rbr-trade .rbr-trade-wallet{min-height:26px;gap:8px}
 @media(max-width:520px){main.rbr-trade{padding:10px 12px 24px}.rbr-trade .rbr-trade-card{padding:16px}.rbr-trade .rbr-trade-tabs > button{flex:1;min-width:0;padding:10px}.rbr-trade .rbr-trade-purchase{gap:12px}.rbr-trade .rbr-trade-purchase > div{display:flex;flex-direction:column;gap:7px}.rbr-trade .rbr-trade-wallet{justify-content:flex-end}.rbr-trade .rbr-trade-hero{padding:10px 0 16px}}
+
+/* Live company-data filters, scoped to the India Trade page. */
+.rbr-trade .rbr-trade-company-filters{grid-template-columns:repeat(2,minmax(0,1fr))}
+.rbr-trade .rbr-trade-company-filters select{display:block;width:100%;min-width:0;height:40px;padding:8px 10px;border:1px solid var(--rbr-border);border-radius:5px;background:#fff;color:#20242b;font:inherit}
+.rbr-trade .rbr-trade-company-filters select:focus-visible{outline:2px solid var(--rbr-blue);outline-offset:3px}
+.rbr-trade .rbr-trade-contact-filters{min-width:0;border:0;margin:18px 0 0;padding:0}
+.rbr-trade .rbr-trade-contact-filters legend{font-size:13px;font-weight:600;margin:0 0 8px;padding:0;color:#344054}
+.rbr-trade .rbr-trade-contact-filters>div{display:flex;flex-wrap:wrap;gap:12px 24px}
+.rbr-trade .rbr-trade-contact-filters label{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:400;cursor:pointer}
+.rbr-trade .rbr-trade-contact-filters input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--rbr-blue)}
+.rbr-trade .rbr-trade-available{color:#176945;font-weight:500}
+.rbr-trade .rbr-trade-unavailable{color:#606875}
+.rbr-trade .rbr-trade-purchase-note{font-size:12px;margin:12px 0 0}
+.rbr-trade .rbr-trade-pop small{font-size:11px}
+.rbr-trade .rbr-trade-scroll td:nth-child(3){white-space:normal;min-width:140px;max-width:230px}
+@media(max-width:520px){.rbr-trade .rbr-trade-company-filters{grid-template-columns:1fr}.rbr-trade .rbr-trade-contact-filters>div{gap:10px 18px}.rbr-trade .rbr-trade-pop{width:min(280px,75vw)}}
