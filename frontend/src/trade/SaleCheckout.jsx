@@ -2,14 +2,162 @@ import React, { useCallback, useContext, useEffect, useRef, useState } from 'rea
 import { Store } from '../Store';
 import { watchSession, currentSession, requestLogin, clearSession, watchDisplay, rememberDisplay, forgetDisplay } from './saleSession';
 import {
-  beginDownload, checkOrder, fail, loadCheckout, newRequestId, openCheckout, request, sameFile,
+  beginDownload, checkCoverage, checkOrder, creditQuote, orderPaise, fail, loadCheckout, newRequestId, openCheckout, request, sameFile,
 } from './saleClient';
 import './SaleCheckout.css';
 
 const money = value => '₹' + value.toLocaleString('en-IN');
 const balanceText = units => Math.floor(units / 10).toLocaleString('en-IN') + '.' + (units % 10);
 const credits = value => balanceText(value) + ' credits';
-const total = item => item.kind === 'wallet' ? credits(item.units) : money(item.rupees);
+const tiers = [
+  { from: 5001, range: '5,001–10,000' },
+  { from: 10001, range: '10,001–50,000' },
+  { from: 50001, range: '50,001+' },
+].map(tier => ({ ...tier, ...creditQuote(tier.from) }));
+
+const countText = n => n.toLocaleString('en-IN');
+const cash = paise => money(Math.floor(paise / 100)) +
+  (paise % 100 ? '.' + String(paise % 100).padStart(2, '0') : '');
+
+function offerPrice(pack, enabled) {
+  // Accept whole digits or correctly grouped amounts, including 1,00,000.
+  const digits = pack.replace(/,/g, '');
+  if (!/^[1-9][0-9]{0,12}$/.test(digits)) return null;
+  const quantity = Number(digits);
+  if (pack !== digits && pack !== countText(quantity) && pack !== quantity.toLocaleString('en-US')) return null;
+  return enabled || quantity <= 1000 ? creditQuote(quantity) : null;
+}
+
+function coinStack(level) {
+  return (
+    <svg className="rbr-offer-art" viewBox="0 0 82 62" aria-hidden="true" focusable="false">
+      <ellipse fill="currentColor" opacity=".09" cx="41" cy="55" rx="38" ry="6" />
+      {[0, 1, 2].slice(0, level).map((i) => {
+        const x = 41 + (i - (level - 1) / 2) * 21;
+        const n = i + 2;
+        return <g key={i} transform={'translate(' + x + ' ' + (i % 2 ? 50 : 52) + ')'}>
+          {Array.from({ length: n }, (_, j) =>
+            <g key={j} transform={'translate(0 ' + -j * 8 + ')'}>
+              <path fill="currentColor" d="M-15 -8h30v8c0 7-30 7-30 0z" stroke="currentColor" strokeWidth="1.5" />
+              <path d="M-10 -5v8m4-6v7" stroke="white" opacity=".4" strokeWidth="2" />
+              <ellipse cx="0" cy="-8" rx="15" ry="5.5" fill="white" stroke="currentColor" strokeWidth="1.6" />
+              <ellipse cx="0" cy="-8" rx="10" ry="3" fill="currentColor" opacity=".24" />
+            </g>)}
+        </g>;
+      })}
+      <path d="M22 4Q22 13 30 13Q22 13 22 22Q22 13 14 13Q22 13 22 4" fill="currentColor" />
+      <path d="M37 0q0 6 5 6q-5 0-5 6q0-6-5-6q5 0 5-6" fill="currentColor" opacity=".55" />
+    </svg>
+  );
+}
+
+function quickPacks(needed, enabled) {
+  // The first card fills this customer's shortfall. A matching preset appears only once.
+  const presets = enabled ? [100, 500, 5001] : [100, 500];
+  const includeFile = Number.isSafeInteger(needed) && needed > 0 &&
+    (enabled || needed <= 1000) && Boolean(creditQuote(needed));
+  const quantities = includeFile ? [needed, ...presets.filter(n => n !== needed)] : presets;
+  return quantities.map(creditQuote);
+}
+
+const creditTerms = 'Credit purchases are non-refundable, except where required by law.';
+const fileTerms = 'Once delivered, digital downloads are non-refundable, except where required by law.';
+
+function creditChoices({ pack, setPack, quote, enabled, busy, needed = 0, ratesOpen = false, setRatesOpen }) {
+  const packs = quickPacks(needed, enabled);
+  const next = enabled && quote && tiers.find(t => t.from > quote.credits);
+  const difference = next ? next.amountPaise - quote.amountPaise : 0;
+  const extra = next ? next.from - quote.credits : 0;
+  // Suggest an upgrade only if it costs less, costs the same or is within 5% of the entered total.
+  const nearOffer = next && difference <= Math.floor(quote.amountPaise / 20);
+  return (
+    <div className="rbr-offers">
+      <p className="rbr-offer-intro">{enabled
+        ? 'Choose a pack or enter a quantity. The discount applies to every credit in your purchase.'
+        : 'Choose a pack or enter a quantity. Each credit costs ₹10.'}</p>
+      <div className="rbr-quick-packs" role="group" aria-label="Credit packs">
+        {packs.map(q => {
+          const selected = quote?.credits === q.credits;
+          const forFile = q.credits === needed;
+          const quantity = countText(q.credits) + (q.credits === 1 ? ' credit' : ' credits');
+          return <button key={q.credits} type="button" disabled={busy}
+            className={'rbr-quick-pack' + (q.discount ? ' rbr-quick-deal' : '')}
+            aria-current={selected ? 'true' : undefined}
+            aria-label={quantity + ' for ' + cash(q.amountPaise) + (forFile ? ', for this file' : '') +
+              (q.discount ? ', ' + q.discount + '% off, save ' + cash(q.savingsPaise) : '')}
+            onClick={() => setPack(String(q.credits))}>
+            <span className="rbr-quick-title"><strong>{quantity}</strong>
+              {q.discount > 0 && <span className="rbr-quick-badge">{q.discount}% off</span>}
+            </span>
+            <span className="rbr-quick-price">{cash(q.amountPaise)}</span>
+            {forFile && <span className="rbr-quick-file">For this file</span>}
+            {q.discount > 0 && <span className="rbr-quick-saving">Save {cash(q.savingsPaise)}</span>}
+          </button>;
+        })}
+      </div>
+      {enabled && <details className="rbr-offer-rates" open={ratesOpen || undefined}
+        onToggle={event => setRatesOpen?.(event.currentTarget.open)}>
+        <summary>See bulk rates · Save up to 25%</summary>
+        <div className="rbr-offer-grid" role="group" aria-label="Bulk discounts">
+          {tiers.map((t, i) => {
+            const selected = quote?.discount === t.discount;
+            const unit = cash(1000 - 10 * t.discount);
+            return <button type="button" key={t.from}
+              className={'rbr-offer-tier rbr-tier-' + i} aria-pressed={selected}
+              aria-label={selected
+                ? t.discount + '% discount applied to ' + countText(quote.credits) + ' credits'
+                : 'Choose ' + countText(t.from) + ' credits at ' + unit + ' each, ' + t.discount + '% off'}
+              onClick={() => { if (!selected) setPack(String(t.from)); }} disabled={busy}>
+              <span className="rbr-offer-banner">
+                <span className="rbr-offer-discount">{t.discount}% off</span>
+                {i === 2 && <span className="rbr-offer-best">Best value</span>}
+                <span className="rbr-offer-tick" aria-hidden="true">{selected ? '✓' : ''}</span>
+              </span>
+              <strong>{t.range} credits</strong>
+              <span className="rbr-offer-rate">{unit} per credit</span>
+              {coinStack(i + 1)}
+              <span className="rbr-offer-benefit">Save {cash(t.savingsPaise)} or more</span>
+            </button>;
+          })}
+        </div>
+      </details>}
+      <div className="rbr-offer-body">
+        <div className="rbr-offer-edit">
+          <label htmlFor="rbr-sale-quantity">Credits to add</label>
+          <input type="text" inputMode="numeric" id="rbr-sale-quantity" autoComplete="off"
+            value={pack} placeholder="Enter quantity" aria-invalid={Boolean(pack && !quote)}
+            disabled={busy} onChange={event => setPack(event.target.value.trim())} />
+          {pack && !quote && <span className="rbr-trade-error" role="alert">{enabled
+            ? 'Enter a whole number of credits, such as 3,000 or 5,001.'
+            : 'Enter a whole number from 1 to 1,000.'}</span>}
+          {nearOffer && <div className="rbr-offer-next" role="status">
+            <span>{difference < 0
+              ? 'Get ' + countText(extra) + ' more ' + (extra === 1 ? 'credit' : 'credits') + ' and pay ' + cash(-difference) + ' less.'
+              : difference === 0 ? 'Get ' + countText(extra) + ' more credits for the same total.'
+              : 'Add ' + countText(extra) + (extra === 1 ? ' credit' : ' credits') + ' for ' + next.discount + '% off the whole purchase.'}</span>
+            <button type="button" disabled={busy} className="rbr-trade-link" onClick={() => setPack(String(next.from))}>
+              Choose {countText(next.from)} for {cash(next.amountPaise)} <span aria-hidden="true">→</span>
+            </button>
+          </div>}
+        </div>
+        <div role="status" aria-live="polite" aria-atomic="true" className="rbr-offer-bill">
+          {quote ? <>
+            <div><span>{countText(quote.credits)} {quote.credits === 1 ? 'credit' : 'credits'} × ₹10</span>
+              <span>{cash(quote.listPaise)}</span></div>
+            {quote.discount > 0 && <div className="rbr-offer-saved">
+              <span>You save {quote.discount}%</span><strong>−{cash(quote.savingsPaise)}</strong>
+            </div>}
+            <div className="rbr-offer-total"><span>You pay</span><strong>{cash(quote.amountPaise)}</strong></div>
+            <span className="rbr-gst-line">GST included</span>
+          </> : <span>Enter a quantity to see your total. GST included.</span>}
+        </div>
+      </div>
+      <small className="rbr-refund-note" id="rbr-purchase-terms">{creditTerms}</small>
+    </div>
+  );
+}
+
+const total = item => item.kind === 'wallet' ? credits(item.units) : cash(orderPaise(item));
 const dateText = item => new Date(item.createdAt * 1000).toLocaleString('en-IN', {
   day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit',
 });
@@ -24,7 +172,7 @@ function describe(item) {
   return [
     filters.country || 'All countries', filters.product || 'All products',
     fields.length ? 'With ' + fields.join(', ') : '',
-    item.count + (item.count === 1 ? ' record' : ' records'), item.format.toUpperCase(),
+    countText(item.count) + (item.scope === 'new' ? ' new' : '') + (item.count === 1 ? ' record' : ' records'), item.format.toUpperCase(),
   ].filter(Boolean).join(' · ');
 }
 
@@ -69,7 +217,8 @@ export default function SaleCheckout(props) {
   return <OrderPanel {...props} saved={saved?.viewer === header ? saved : null} key={scope.generation + (token ? '-on' : '-off')} token={token} />;
 }
 
-function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeBusy }) {
+function OrderPanel({ saved, token, count: matched, selection, rupees: fullPrice, columns, setTradeBusy }) {
+  const [snapshot, setSnapshot] = useState(null);
   const [format, setFormat] = useState('xlsx');
   const [wallet, setWallet] = useState(null);
   const [items, setItems] = useState([]);
@@ -87,20 +236,35 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
   const reviewBox = useRef(null);
 
   const busy = Boolean(progress);
-  const hasRows = Number.isSafeInteger(count) && count > 0 && count <= 2000 &&
-    selection?.tradeType === 'EXPORTS' && rupees === Math.ceil(count * 1723 / 100);
+  const hasMatches = Number.isSafeInteger(matched) && matched > 0 && matched <= 2000 &&
+    selection?.tradeType === 'EXPORTS' && fullPrice === Math.ceil(matched * 1723 / 100);
+  // The account and the filters must both still match when a response arrives.
+  const selectionKey = JSON.stringify([selection, matched]);
+  const incremental = Boolean(token && wallet?.newRecords === true && hasMatches && wallet.canBuy);
+  const checked = incremental && snapshot?.wallet === wallet && snapshot.key === selectionKey ? snapshot : null;
+  const coverage = checked?.coverage;
+  const count = incremental ? coverage?.newCount || 0 : matched;
+  const rupees = incremental ? Math.ceil(count * 1723 / 100) : fullPrice;
+  const hasRows = hasMatches && count > 0 && (!token || Boolean(wallet && historyReady));
+  const newOnly = coverage ? { scope: 'new', quoteId: coverage.quoteId } : {};
+  const returning = coverage && coverage.owned > 0;
   const balance = wallet?.balanceUnits;
   const short = hasRows && wallet && balance < rupees;
   const paused = wallet?.canBuy === false;
   const websiteOnly = !token && saved?.websiteOnly === true;
   const blocked = websiteOnly || saved?.checking === true || busy || Boolean(review || pending) || Boolean(token && (!wallet || !historyReady || paused));
-  const quantity = /^[1-9][0-9]{0,3}$/.test(pack) ? Number(pack) : 0;
-  const validPack = quantity >= 1 && quantity <= 1000;
-  const searchKey = JSON.stringify([selection, count, format]);
-  const previous = hasRows && items.find(item => item.status === 'paid' && sameFile(item, { count, selection, format }));
+  const bulk = wallet?.bulkCredits === true;
+  const quote = offerPrice(pack, bulk);
+  const validPack = quote !== null;
+  const searchKey = JSON.stringify([selectionKey, count, format, coverage?.quoteId]);
+  // A historical file can contain only part of today's matches. Label it by
+  // date and size. It is a free copy, never proof of which rows to sell.
+  const previous = hasMatches && items.find(item => item.status === 'paid' && item.kind !== 'topup' &&
+    sameFile(item, { ...item, selection, format, count: incremental ? item.count : matched }));
+  const needed = short && (incremental || !previous) ? Math.ceil((rupees - balance) / 10) : 0;
   const openDirect = target => items.find(item => item.kind === 'direct' &&
     ['ready', 'posting'].includes(item.status) && sameFile(item, target));
-  const unfinished = hasRows && openDirect({ count, selection, format });
+  const unfinished = hasRows && openDirect({ count, selection, format, ...newOnly });
 
   // All reads and writes stay tied to one verified session. A delayed response
   // from an old account must not update the new UI or trigger a file download.
@@ -114,6 +278,29 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
     ensure(signal);
     return data;
   }, [ensure, token]);
+
+  useEffect(() => {
+    setSnapshot(null);
+    if (!incremental || !historyReady) return undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const [filters, size] = JSON.parse(selectionKey);
+    Promise.resolve().then(async () => {
+      if (signal.aborted) return;
+      try {
+        const data = await call(signal, '/trade/history', { selection: filters });
+        const verified = checkCoverage(data, size);
+        if (!signal.aborted) setSnapshot({ key: selectionKey, wallet, coverage: verified });
+      } catch (error) {
+        if (signal.aborted || activeToken() !== token) return;
+        if (error.status === 401) { clearSession(); return; }
+        setSnapshot({ key: selectionKey, wallet,
+          error: error.publicMessage || 'We could not check your purchases. Refresh your balance and orders to try again.' });
+        setExpanded(true);
+      }
+    });
+    return () => controller.abort();
+  }, [call, selectionKey, incremental, historyReady, wallet, token]);
 
   const run = useCallback(async (label, work, background = false) => {
     const signal = lifetime.current?.signal;
@@ -147,7 +334,8 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
 
   const refresh = useCallback(async (signal, first = false) => {
     const stats = await call(signal, '/wallet/balance');
-    if (!Number.isSafeInteger(stats.balanceUnits) || stats.balanceUnits < 0 || typeof stats.canBuy !== 'boolean') {
+    if (!Number.isSafeInteger(stats.balanceUnits) || stats.balanceUnits < 0 || typeof stats.canBuy !== 'boolean' ||
+        (stats.newRecords !== undefined && typeof stats.newRecords !== 'boolean')) {
       setWallet(null);
       throw fail('We could not confirm your balance. Please refresh your account.');
     }
@@ -215,7 +403,7 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
     setItems(old => [item, ...old.filter(row => row.id !== item.id)].slice(0, 100));
   }
 
-  function start(kind) {
+  function start(kind, ratesOpen = false) {
     if (blocked || locked.current || (kind !== 'topup' && (!hasRows || unfinished))) return;
     if (!token || activeToken() !== token) {
       requestLogin();
@@ -224,10 +412,10 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
     setMessage('');
     setProblem('');
     if (kind === 'topup') {
-      const needed = short ? Math.ceil((rupees - balance) / 10) : 0;
-      setPack(needed > 0 ? String(Math.min(needed, 1000)) : '');
+      setPack(needed && (bulk || needed <= 1000) ? String(needed) : '');
     }
-    setReview({ kind, selection, count, rupees, units: rupees, format, searchKey });
+    setReview({ kind, selection, count, rupees, units: rupees, format, searchKey,
+      ...(kind === 'topup' ? { ratesOpen } : newOnly) });
   }
 
   async function file(signal, item) {
@@ -246,10 +434,8 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
     setMessage(item.kind === 'topup' ? 'Credits added to your account.' : 'Payment confirmed. Your file is ready.');
     setHistoryReady(false);
     setWallet(null);
-    if (item.kind !== 'direct') {
-      // Other tabs must fetch their own amount. Never broadcast customer data.
-      try { window.localStorage.setItem('rbr.in.credits.changed', String(Date.now())); } catch { /* Optional. */ }
-    }
+    // Other tabs must fetch their own balance and ownership. Broadcast no account details.
+    try { window.localStorage.setItem('rbr.in.credits.changed', String(Date.now())); } catch { /* Optional. */ }
     // Dispatch file access first. Even a browser download failure must refresh
     // a balance that may already have been debited.
     try {
@@ -326,7 +512,9 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
   }
 
   const configurable = review?.kind === 'topup' && !review.id;
-  const summary = configurable ? { kind: 'topup', rupees: quantity * 10, units: quantity * 10 } : review;
+  const summary = configurable ? { kind: 'topup', ...quote } : review;
+  const projected = configurable && quote && wallet && Number.isSafeInteger(balance + quote.units)
+    ? balance + quote.units : null;
   const notEnough = summary?.kind === 'wallet' && (!wallet || balance < summary.units);
   const conflict = summary?.kind === 'wallet' && openDirect(summary);
   const canConfirm = token && wallet?.canBuy && historyReady && summary && !busy && !notEnough && !conflict &&
@@ -344,7 +532,7 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
     }
     run('Checking your order…', async signal => {
       const payload = { kind: review.kind, requestId: newRequestId(),
-        ...(configurable ? { credits: quantity } : { selection, count, format }) };
+        ...(configurable ? { credits: quote.credits } : { selection, count, format, ...newOnly }) };
       await place(signal, summary, payload);
     });
   }
@@ -370,12 +558,12 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
   return (
     <section className="rbr-trade-card rbr-trade-checkout">
       <div className="rbr-trade-heading">
-        <h2>{hasRows ? 'Complete Dataset Details' : 'Your account'}</h2>
+        <h2>{hasMatches ? 'Complete Dataset Details' : 'Your account'}</h2>
         {token && <button type="button" className="rbr-trade-link" onClick={() => updateAccount()}
           disabled={busy}>Refresh balance &amp; orders</button>}
       </div>
-      {hasRows && <div className="rbr-trade-details">
-        <div><small>Matching records</small><strong>{count.toLocaleString('en-IN')}</strong></div>
+      {hasMatches && <div className="rbr-trade-details">
+        <div><small>Matching records</small><strong>{countText(matched)}</strong></div>
         <div><small>Data fields</small>{columns}</div>
         <label><small>File format</small>
           <select aria-label="File format" value={format} onChange={event => setFormat(event.target.value)}
@@ -386,9 +574,28 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
       </div>}
 
       {paused && <p className="rbr-sale-note">New purchases are temporarily unavailable. You can still access paid files in Recent orders.</p>}
+      {incremental && historyReady && !checked && <p className="rbr-sale-note" role="status">Checking which records you already own…</p>}
+      {checked?.error && <p className="rbr-trade-error" role="alert">{checked.error}</p>}
+      {returning && <div className="rbr-ownership" role="status">
+        <div>
+          <strong>{count ? countText(count) + (count === 1 ? ' new record' : ' new records') + ' to download'
+            : 'You already own all matching records'}</strong>
+          <span>{count ? countText(coverage.owned) + ' already purchased. Only the new records are included in this file.'
+            : 'Your original files are available free in Recent orders.'}</span>
+        </div>
+        {coverage.changed > 0 && <p>{countText(coverage.changed)} {coverage.changed === 1
+          ? 'previously purchased record has' : 'previously purchased records have'} changed.
+          {coverage.addedDetails > 0 && (' ' + countText(coverage.addedDetails) +
+            (coverage.addedDetails === 1 ? ' has' : ' have') + ' new contact details.')}
+          {' '}Updates are excluded from this file and price.</p>}
+      </div>}
       {!paused && hasRows && <div className="rbr-sale-price">
-        <small>Total Dataset Price</small>
-        <strong className="rbr-trade-price">{money(rupees)}</strong>
+        <small>{returning ? 'Price for new records only' : 'Total Dataset Price'}</small>
+        <div className="rbr-total-with-tax">
+          <strong className="rbr-trade-price">{money(rupees)}</strong>
+          <span className="rbr-gst-line">GST included</span>
+        </div>
+        {!token && !websiteOnly && !saved && <small>Sign in to exclude records you already own.</small>}
       </div>}
       <div className="rbr-trade-purchase">
         {hasRows && !paused && <div>
@@ -396,7 +603,9 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
             ? <button type="button" className="rbr-trade-primary" disabled={blocked} onClick={() => checkStatus(unfinished, true)}>
                 Resume Razorpay order
               </button>
-            : <button type="button" className="rbr-trade-primary" disabled={blocked} onClick={() => start('direct')}>Buy &amp; Download</button>}
+            : <button type="button" className="rbr-trade-primary" disabled={blocked} onClick={() => start('direct')}>
+                {returning ? 'Buy & Download ' + countText(count) + (count === 1 ? ' new record' : ' new records') : 'Buy & Download'}
+              </button>}
         </div>}
         <div className="rbr-sale-credits">
           {hasRows && !paused && <button type="button" className="rbr-trade-outline" disabled={blocked || Boolean(short || unfinished)}
@@ -414,7 +623,15 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
             {!paused && <button type="button" className="rbr-trade-mini" onClick={() => start('topup')}
               disabled={blocked}>+ Purchase Credits</button>}
           </div>
-          {!paused && !unfinished && short && <small className="rbr-sale-short">You need {credits(rupees - balance)} more for this file.</small>}
+          {bulk && !paused && !review && !pending &&
+            <button type="button" className="rbr-offer-teaser" disabled={blocked} onClick={() => start('topup', true)}>
+              <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" focusable="false">
+                <path d="M2 3a1 1 0 0 1 1-1h7l8 8-8 8-8-8Z" fill="none" stroke="currentColor" strokeWidth="1.6"/>
+                <circle cx="6.5" cy="6.5" r="1.5" fill="currentColor"/>
+              </svg>
+              Save up to 25% on bulk credits <span aria-hidden="true">→</span>
+            </button>}
+          {!paused && !unfinished && (incremental || !previous) && short && <small className="rbr-sale-short">You need {credits(rupees - balance)} more for this file.</small>}
         </div>
       </div>
 
@@ -422,26 +639,41 @@ function OrderPanel({ saved, token, count, selection, rupees, columns, setTradeB
         A Razorpay order for this selection is open. Resume it to check whether payment went through before paying again.
       </p>}
       {previous && <div className="rbr-sale-owned">
-        <span>You bought a matching selection on {dateText(previous)}.</span>
+        <span>{incremental
+          ? 'Previous file for these filters · ' + countText(previous.count) + (previous.count === 1 ? ' record' : ' records') +
+            ' · ' + dateText(previous) + '. Download this original file for free.'
+          : 'You bought a matching selection on ' + dateText(previous) + '. Download that file again for free.'}</span>
         <button type="button" className="rbr-trade-link" disabled={busy}
           onClick={() => run('Preparing your download…', signal => file(signal, previous))}>Download previous file</button>
       </div>}
 
       {!paused && summary && <div className="rbr-trade-review" ref={reviewBox} tabIndex={-1}>
         <h3>{summary.kind === 'topup' ? 'Purchase credits' : 'Confirm your download'}</h3>
-        {configurable && <label>Credits to add (1–1,000)
-          <input type="number" min="1" max="1000" step="1" inputMode="numeric" value={pack}
-            onChange={event => setPack(event.target.value)} disabled={busy} />
-        </label>}
-        {configurable && !validPack
-          ? <p>Enter a whole number from 1 to 1,000. Each credit costs ₹10.</p>
-          : <p>{describe(summary)}</p>}
+        {configurable
+          ? creditChoices({ pack, setPack, quote, enabled: bulk, busy, needed, ratesOpen: review.ratesOpen })
+          : <>
+              <p>{describe(summary)}</p>
+              <div className="rbr-total-with-tax">
+                <strong>{summary.kind === 'wallet' ? 'You spend ' : 'You pay '}{total(summary)}</strong>
+                <span className="rbr-gst-line">GST included</span>
+              </div>
+              <small className="rbr-refund-note" id="rbr-purchase-terms">
+                {summary.kind === 'topup' ? creditTerms : fileTerms}
+              </small>
+            </>}
+        {configurable && <p className="rbr-projection">Adding credits and buying a file are separate steps.</p>}
+        {projected !== null && <p className="rbr-projection">
+          After top-up · {credits(projected)}
+          {hasRows && !unfinished && (incremental || !previous) && (projected >= rupees
+            ? ' · After downloading this file · ' + credits(projected - rupees)
+            : ' · Still needed for this file · ' + credits(rupees - projected))}
+        </p>}
         {summary.id && <p>Original order from {dateText(summary)} · Ref. {summary.id.slice(-8)}</p>}
         {conflict && <p>Check the pending Razorpay order for this file in Recent orders.</p>}
         {!conflict && notEnough && <p>Insufficient credits. Refresh your account or purchase credits.</p>}
-        <div className="rbr-trade-actions">
+        <div className={'rbr-trade-actions' + (configurable ? ' rbr-offer-actions' : '')}>
           <button type="button" className="rbr-trade-link" disabled={busy} onClick={() => { setReview(null); setMessage(''); }}>Cancel</button>
-          <button type="button" className="rbr-trade-primary" disabled={!canConfirm} onClick={confirm}>
+          <button type="button" className="rbr-trade-primary" aria-describedby="rbr-purchase-terms" disabled={!canConfirm} onClick={confirm}>
             {summary.kind === 'wallet' ? 'Spend ' + total(summary)
               : configurable && !validPack ? 'Pay with Razorpay' : 'Pay ' + total(summary) + ' with Razorpay'}
           </button>
