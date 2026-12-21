@@ -1,0 +1,66 @@
+.rbr-trade .rbr-trade-checkout .rbr-trade-heading { margin-bottom: 14px; }
+.rbr-trade .rbr-trade-details select,
+.rbr-trade .rbr-trade-review input {
+  display: block;
+  min-width: 0;
+  min-height: 40px;
+  width: min(100%, 215px);
+  border: 1px solid #bcc8d9;
+  border-radius: 5px;
+  background: #fff;
+  padding: 7px 10px;
+  color: var(--rbr-dark);
+  margin: 4px 0 0;
+}
+.rbr-trade .rbr-trade-review input { font-size: 16px; }
+.rbr-trade .rbr-sale-price { margin-top: 16px; }
+.rbr-trade .rbr-sale-price small { color: var(--rbr-muted); }
+.rbr-trade .rbr-sale-price strong { display: block; margin-top: 5px; }
+.rbr-trade .rbr-sale-price + .rbr-trade-purchase { margin-top: 10px; }
+.rbr-trade .rbr-sale-credits { grid-column: -2 / -1; }
+.rbr-trade .rbr-trade-wallet small strong { color: var(--rbr-dark); font-weight: 700; }
+.rbr-trade .rbr-trade-wallet .rbr-trade-link { font-size: 13px; }
+.rbr-trade .rbr-trade-purchase .rbr-sale-short { text-align: right; }
+.rbr-trade .rbr-trade-checkout .rbr-sale-note { color: var(--rbr-muted); margin-bottom: 0; }
+.rbr-trade .rbr-trade-checkout .rbr-trade-review { border-radius: 8px; scroll-margin-top: 130px; }
+.rbr-trade .rbr-trade-review h3 { font-size: 17px; color: var(--rbr-dark); margin: 0 0 10px; }
+.rbr-trade .rbr-trade-review label { display: block; font-weight: 600; }
+.rbr-trade .rbr-trade-review p { line-height: 1.6; }
+.rbr-trade .rbr-trade-feedback { font-size: 14px; }
+.rbr-trade .rbr-trade-history, .rbr-trade .rbr-sale-owned {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rbr-border);
+}
+.rbr-trade .rbr-trade-history summary {
+  cursor: pointer;
+  padding: 4px 0;
+  font-weight: 600;
+  color: var(--rbr-blue);
+}
+.rbr-trade .rbr-trade-order, .rbr-trade .rbr-sale-owned {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.rbr-trade .rbr-trade-order {
+  padding: 14px 0;
+  border-top: 1px solid var(--rbr-border);
+  overflow-wrap: anywhere;
+}
+.rbr-trade .rbr-trade-order small { display: block; color: var(--rbr-muted); font-size: 13px; }
+.rbr-trade .rbr-trade-order > div:first-child { flex: 1 1 300px; }
+.rbr-trade .rbr-trade-order .rbr-trade-actions { justify-content: flex-start; }
+@media (max-width: 640px) {
+  .rbr-trade .rbr-trade-details select { padding: 4px; font-size: 16px; }
+  .rbr-trade .rbr-trade-details { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rbr-trade .rbr-trade-details label { grid-column: 1 / -1; }
+  .rbr-trade .rbr-trade-details select { width: 100%; }
+  .rbr-trade .rbr-trade-purchase { gap: 10px; }
+  .rbr-trade .rbr-trade-wallet { justify-content: space-between; }
+  .rbr-trade .rbr-trade-wallet .rbr-trade-mini { min-height: 38px; }
+  .rbr-trade .rbr-trade-purchase .rbr-sale-short { text-align: left; }
+  .rbr-trade .rbr-trade-review .rbr-trade-actions { justify-content: space-between; }
+}
