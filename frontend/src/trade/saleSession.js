@@ -4,6 +4,15 @@ import { API } from './saleConfig';
 // site endpoints. Pause new purchases on the server before using this.
 const USE_SALES_LOGIN = true;
 const KEY = 'rbr.india.sales.v2';
+const RENEW_API = 'https://nhcy2p4yp9.execute-api.ap-south-1.amazonaws.com';
+const DEVICE_DB = 'rbr.india.sales.device.v1';
+const ACTIVE_MS = 5 * 60 * 1000;
+const provisional = new WeakSet();
+let activeUntil = 0;
+let loginEpoch = 0;
+let renewing = null;
+let retry = null;
+let blockedToken = '';
 let websiteOnlyContext = null;
 const CHANGED = 'rbr:sales-login-changed';
 const OPEN = 'rbr:sales-open-login';
@@ -11,6 +20,89 @@ const validToken = token => typeof token === 'string' && /^[a-zA-Z0-9_-]{43}$/.t
 const live = () => ['https://rajanbusinessreports.in', 'https://www.rajanbusinessreports.in'].includes(window.location.origin) &&
   /^https:\/\/[a-z0-9]{10}\.execute-api\.ap-south-1\.amazonaws\.com$/.test(API);
 const signal = () => window.dispatchEvent(new Event(CHANGED));
+const configured = () => USE_SALES_LOGIN && live() &&
+  API === 'https://q6637d5lf8.execute-api.ap-south-1.amazonaws.com' &&
+  /^https:\/\/[a-z0-9]{10}\.execute-api\.ap-south-1\.amazonaws\.com$/.test(RENEW_API) && RENEW_API !== API;
+const enrolled = rec => validToken(rec?.grant) && validToken(rec?.keyId);
+const encode = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+// The device key never goes in localStorage, a request body or a log. Wait
+// for commit and read it back before attempting the single OTP verification.
+function keyStore(operation, id, key) {
+  return new Promise((resolve, reject) => {
+    const open = window.indexedDB.open(DEVICE_DB, 1);
+    let done = false;
+    let transaction;
+    const finish = (error, result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (error) reject(new Error('Device key storage unavailable.'));
+      else resolve(result);
+    };
+    const timer = setTimeout(() => {
+      finish(true);
+      try { transaction?.abort(); } catch { /* Already complete. */ }
+    }, 4000);
+    open.onupgradeneeded = () => open.result.createObjectStore('keys');
+    open.onerror = open.onblocked = () => finish(true);
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        if (done) return;
+        transaction = db.transaction('keys', operation === 'get' ? 'readonly' : 'readwrite');
+        const store = transaction.objectStore('keys');
+        const request = operation === 'put' ? store.put(key, id) : store[operation](id);
+        transaction.oncomplete = () => finish(false, request.result);
+        transaction.onabort = transaction.onerror = () => finish(true);
+      } catch { finish(true); } finally { db.close(); }
+    };
+  });
+}
+
+function forgetKey(id) {
+  if (validToken(id)) keyStore('delete', id).catch(() => {});
+}
+
+function supportsRenewal() {
+  try {
+    return Boolean(configured() && window.crypto?.subtle && window.indexedDB &&
+      typeof window.navigator?.locks?.request === 'function');
+  } catch { return false; }
+}
+
+async function makeDevice() {
+  if (!supportsRenewal()) return null;
+  let keyId;
+  try {
+    const { subtle } = window.crypto;
+    const pair = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+    const { kty, crv, x, y } = await subtle.exportKey('jwk', pair.publicKey);
+    if (pair.privateKey.extractable || !validToken(x) || !validToken(y)) return null;
+    keyId = encode(window.crypto.getRandomValues(new Uint8Array(32)));
+    await keyStore('put', keyId, pair.privateKey);
+    const check = await keyStore('get', keyId);
+    if (check?.type !== 'private' || check.extractable !== false) throw new Error();
+    return { keyId, publicKey: { kty, crv, x, y } };
+  } catch {
+    forgetKey(keyId);
+    return null;
+  }
+}
+
+async function prepareLogin() {
+  if (!supportsRenewal()) return null;
+  // This probe contains no customer data or OTP. A paused pilot, rollback
+  // or unreachable service keeps the original one-hour checkout sign-in.
+  const [device, ready] = await Promise.all([
+    makeDevice(),
+    auth('ready', {}, null, true).then(data => data.ready === true, () => false),
+  ]);
+  if (ready) return device;
+  forgetKey(device?.keyId);
+  return null;
+}
 
 // These fields align the visible profile with the verified account, and
 // never provide server access. Only a fresh server credential can do that.
@@ -19,30 +111,38 @@ function readRecord() {
     const raw = window.localStorage.getItem(KEY);
     if (!raw || raw.length > 512) return null;
     const stored = JSON.parse(raw);
-    if (!validToken(stored?.token) || !validToken(stored?.binding) ||
+    if (!validToken(stored?.token) || stored.token === blockedToken || !validToken(stored?.binding) ||
         !Number.isSafeInteger(stored?.expiresAt) || !/^\+91[6-9]\d{9}$/.test(stored.customerId)) return null;
     return stored;
   } catch { return null; }
 }
 
-export function currentSession() {
-  const rec = readRecord();
-  if (!live() || !rec || rec.expiresAt <= Date.now()) return null;
+function matchingAccount(rec) {
+  if (!live() || !rec) return null;
   try {
     const storage = window.localStorage;
     const siteToken = storage.getItem('authToken') || '';
     if (storage.getItem('isLogin') !== 'true' || storage.getItem('userId') !== rec.customerId ||
         storage.getItem('userPhone') !== rec.customerId || siteToken.split('.')[2] !== rec.binding) return null;
-    return { token: rec.token, expiresAt: rec.expiresAt, customerId: rec.customerId, siteToken };
+    return siteToken;
   } catch { return null; }
 }
 
-async function auth(path, body, token) {
-  if (!live()) throw new Error('Sign-in service is not configured.');
+export function currentSession() {
+  const rec = readRecord();
+  const siteToken = matchingAccount(rec);
+  if (!siteToken || rec.expiresAt <= Date.now()) return null;
+  return { token: rec.token, expiresAt: rec.expiresAt, customerId: rec.customerId, siteToken };
+}
+
+async function auth(path, body, token, device = false) {
+  if (!(device ? configured() : live())) throw new Error('Sign-in service is not configured.');
+  const base = device ? RENEW_API + '/session/' : API + '/login/';
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 27000);
+  const wait = path === 'ready' ? 3000 : device && path !== 'verify' ? 12000 : 27000;
+  const timeout = setTimeout(() => controller.abort(), wait);
   try {
-    const res = await fetch(API + '/login/' + path, {
+    const res = await fetch(base + path, {
       method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
       referrerPolicy: 'no-referrer', keepalive: path === 'logout', signal: controller.signal,
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
@@ -60,32 +160,196 @@ async function auth(path, body, token) {
   } finally { clearTimeout(timeout); }
 }
 
+// Keep only opaque revocation references if the connection drops on logout.
+// The server will never issue access on the strength of a reference alone.
+const REVOKE = DEVICE_DB + '.logout';
+const retiring = new Set();
+
+function outstanding() {
+  try {
+    const raw = window.localStorage.getItem(REVOKE);
+    const list = raw && raw.length < 1200 ? JSON.parse(raw) : null;
+    return Array.isArray(list) ? list.filter(validToken).slice(-16) : [];
+  } catch { return []; }
+}
+
+function storeOutstanding(ids) {
+  try {
+    if (ids.length) window.localStorage.setItem(REVOKE, JSON.stringify(ids.slice(-16)));
+    else window.localStorage.removeItem(REVOKE);
+  } catch { /* Always attempt the network request. */ }
+}
+
+function revoke(grant) {
+  if (!configured() || retiring.has(grant)) return;
+  const pending = outstanding();
+  if (!pending.includes(grant)) storeOutstanding([...pending, grant]);
+  retiring.add(grant);
+  auth('logout', { grant }, null, true).then(result => {
+    if (result.ok === true) storeOutstanding(outstanding().filter(value => value !== grant));
+  }).catch(() => {}).finally(() => retiring.delete(grant));
+}
+
+function retryLogout() {
+  if (configured()) outstanding().forEach(revoke);
+}
+
+function endAccess(record) {
+  if (!record) return;
+  if (enrolled(record)) {
+    forgetKey(record.keyId);
+    revoke(record.grant);
+  }
+  if (validToken(record.token)) auth('logout', {}, record.token).catch(() => {});
+}
+
 export function clearSession() {
+  loginEpoch += 1;
+  retry = null;
   forgetDisplay();
   const old = readRecord();
-  try { window.localStorage.removeItem(KEY); } catch { /* Storage is blocked. */ }
+  // If storage became read-only, a watcher must still stop immediately.
+  try { window.localStorage.removeItem(KEY); } catch {
+    if (old) blockedToken = old.token;
+  }
   signal();
-  if (old) auth('logout', {}, old.token).catch(() => {});
+  endAccess(old);
+}
+
+// A saved profile, a cached amount, and even a previous access token are
+// insufficient for renewal. Only this origin's private key can sign a nonce.
+function due() {
+  const rec = readRecord();
+  return enrolled(rec) && rec.expiresAt <= Date.now() && matchingAccount(rec) && configured() ? rec : null;
+}
+
+function sameLogin(rec, viewer, epoch) {
+  const actual = readRecord();
+  return loginEpoch === epoch && actual?.grant === rec.grant && actual.keyId === rec.keyId &&
+    actual.token === rec.token && actual.customerId === rec.customerId && matchingAccount(actual) === viewer;
+}
+
+export function renewalStatus() {
+  const rec = due();
+  if (!rec) return '';
+  if (!active() && !renewing) return 'idle';
+  return retry?.grant === rec.grant && retry.at > Date.now() ? 'retry' : 'checking';
+}
+
+const active = () => !document.hidden && Date.now() < activeUntil;
+
+async function renew(rec, viewer, epoch) {
+  const current = () => sameLogin(rec, viewer, epoch);
+  if (!current() || !active()) return;
+  const key = await keyStore('get', rec.keyId).catch(() => null);
+  if (!current() || !active()) return;
+  if (key?.type !== 'private' || key.extractable !== false || key.algorithm?.namedCurve !== 'P-256') {
+    clearSession();
+    return;
+  }
+  const grant = rec.grant;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!current() || !active()) return;
+    try {
+      const { nonce } = await auth('challenge', { grant }, null, true);
+      if (!current() || !active()) return;
+      if (!validToken(nonce)) throw new Error('Invalid challenge.');
+      const message = ['RBR-RENEW-1', window.location.origin, grant, nonce].join('\n');
+      const signature = encode(await window.crypto.subtle.sign(
+        { name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(message)));
+      if (!current() || !active()) return;
+      const result = await auth('renew', { grant, nonce, signature }, null, true);
+      const next = result.tradeSession;
+      if (!current()) {
+        // Sign-out or an account switch won the race. A result that arrived
+        // later must never replace the new account's session.
+        if (readRecord()?.grant !== grant) endAccess({ ...rec, token: next?.token });
+        return;
+      }
+      if (result.user?.userId !== rec.customerId || next?.grant !== grant ||
+          !validToken(next.token) || next.token === rec.token || !Number.isSafeInteger(next.expiresAt) ||
+          next.expiresAt <= Date.now() || next.expiresAt > Date.now() + 3660000) {
+        clearSession();
+        return;
+      }
+      window.localStorage.setItem(KEY, JSON.stringify({ ...rec, token: next.token, expiresAt: next.expiresAt }));
+      retry = null;
+      return;
+    } catch (error) {
+      if (attempt === 0 && error.status === 409) continue;
+      throw error;
+    }
+  }
+}
+
+function startRenewal() {
+  const rec = due();
+  if (!rec || renewing || !active() || renewalStatus() === 'retry') return;
+  if (!supportsRenewal()) { clearSession(); return; }
+  const epoch = loginEpoch;
+  const viewer = matchingAccount(rec);
+  if (!viewer) return;
+  // Serialize across all tabs. Re-read the account inside the lock so a
+  // second tab uses the access token already renewed by the first.
+  renewing = Promise.resolve().then(() => window.navigator.locks.request(DEVICE_DB,
+    () => renew(rec, viewer, epoch))).catch(error => {
+    if (!sameLogin(rec, viewer, epoch)) return;
+    if (error.status === 401 || error.status === 403) { clearSession(); return; }
+    const delay = retry?.grant === rec.grant ? Math.min(retry.delay * 2, 300000) : 15000;
+    retry = { grant: rec.grant, at: Date.now() + delay, delay };
+  }).finally(() => {
+    renewing = null;
+    signal();
+  });
+}
+
+export function retryRenewal() {
+  retry = null;
+  activeUntil = Date.now() + ACTIVE_MS;
+  startRenewal();
+  signal();
 }
 
 export function watchSession(callback) {
   let last;
   const check = () => {
+    startRenewal();
     const value = currentSession();
-    const next = value?.token || '';
+    const next = value?.token || renewalStatus();
     if (last !== next) { last = next; callback(value); }
     const old = readRecord();
-    if (old && old.expiresAt <= Date.now() && old.token === readRecord()?.token) {
+    if (old && !enrolled(old) && old.expiresAt <= Date.now() && old.token === readRecord()?.token) {
       try { window.localStorage.removeItem(KEY); } catch { /* Expired entries are ignored. */ }
     }
   };
-  const events = ['storage', 'pageshow', 'focus', CHANGED];
+  const interact = () => {
+    if (document.hidden) { activeUntil = 0; return; }
+    activeUntil = Date.now() + ACTIVE_MS;
+    check();
+  };
+  const movement = () => {
+    if (activeUntil - Date.now() < ACTIVE_MS - 15000) interact();
+  };
+  const events = ['storage', CHANGED];
+  const activity = ['pageshow', 'focus', 'pointerdown', 'keydown'];
   events.forEach(name => window.addEventListener(name, check));
+  activity.forEach(name => window.addEventListener(name, interact));
+  retryLogout();
+  window.addEventListener('online', retryLogout);
+  window.addEventListener('scroll', movement, { passive: true });
+  window.addEventListener('pointermove', movement, { passive: true });
+  document.addEventListener('visibilitychange', interact);
   const interval = window.setInterval(check, 1000);
   check();
+  interact();
   return () => {
     window.clearInterval(interval);
     events.forEach(name => window.removeEventListener(name, check));
+    activity.forEach(name => window.removeEventListener(name, interact));
+    window.removeEventListener('online', retryLogout);
+    window.removeEventListener('scroll', movement);
+    window.removeEventListener('pointermove', movement);
+    document.removeEventListener('visibilitychange', interact);
   };
 }
 
@@ -107,14 +371,39 @@ export async function startLogin(phone) {
 }
 
 export async function confirmLogin(phone, challenge, otp) {
-  const result = await auth('verify', { phone_number: phone, challenge, otp });
-  if (result.user?.userId !== phone || !validToken(result.tradeSession?.token) ||
-      !validToken(result.token?.split('.')[2]) || !Number.isSafeInteger(result.tradeSession?.expiresAt) ||
-      result.tradeSession.expiresAt <= Date.now()) throw new Error('Could not confirm this sign-in.');
-  return result;
+  const epoch = loginEpoch;
+  const original = siteContext();
+  const device = await prepareLogin();
+  const body = { phone_number: phone, challenge, otp };
+  if (device) body.publicKey = device.publicKey;
+  let result;
+  try {
+    const unchanged = () => epoch === loginEpoch && original === siteContext();
+    if (!unchanged()) throw new Error('Account changed.');
+    // No fallback attempt once an OTP has been submitted.
+    result = await auth('verify', body, null, Boolean(device));
+    const sale = result.tradeSession;
+    if (!unchanged() || result.user?.userId !== phone || !validToken(sale?.token) ||
+        !validToken(result.token?.split('.')[2]) || !Number.isSafeInteger(sale?.expiresAt) ||
+        sale.expiresAt <= Date.now()) throw new Error('Could not confirm this sign-in.');
+    if (device && validToken(sale.grant)) {
+      sale.keyId = device.keyId;
+      provisional.add(sale);
+      // The modal may have closed while the server was verifying the code.
+      setTimeout(() => {
+        if (provisional.delete(sale) && readRecord()?.grant !== sale.grant) endAccess(sale);
+      }, 30000);
+    } else forgetKey(device?.keyId);
+    return result;
+  } catch (error) {
+    forgetKey(device?.keyId);
+    if (device && result?.tradeSession) endAccess({ ...result.tradeSession, keyId: device.keyId });
+    throw error;
+  }
 }
 
 export function bindLogin(phone, siteToken, grant) {
+  if (grant) provisional.delete(grant);
   const old = readRecord();
   if (!grant) {
     clearSession();
@@ -128,17 +417,20 @@ export function bindLogin(phone, siteToken, grant) {
       siteContext() === context, null);
     return;
   }
+  loginEpoch += 1;
+  retry = null;
   forgetDisplay();
   try {
     window.localStorage.setItem(KEY, JSON.stringify({
       token: grant.token, expiresAt: grant.expiresAt, customerId: phone, binding: siteToken.split('.')[2],
+      ...(enrolled(grant) ? { grant: grant.grant, keyId: grant.keyId } : {}),
     }));
     if (currentSession()?.token !== grant.token) throw new Error();
   } catch {
-    auth('logout', {}, grant.token).catch(() => {});
+    endAccess(grant);
     throw new Error('Enable website storage so your sign-in can be saved.');
   }
-  if (old && old.token !== grant.token) auth('logout', {}, old.token).catch(() => {});
+  if (old && old.token !== grant.token) endAccess(old);
   signal();
 }
 
