@@ -1,6 +1,7 @@
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Store } from '../Store';
-import { watchSession, currentSession, requestLogin, clearSession, watchDisplay, rememberDisplay, forgetDisplay } from './saleSession';
+import { watchSession, currentSession, requestLogin, clearSession, watchDisplay, rememberDisplay, forgetDisplay,
+  renewalStatus, retryRenewal } from './saleSession';
 import {
   beginDownload, checkCoverage, checkOrder, creditQuote, orderPaise, fail, loadCheckout, newRequestId, openCheckout, request, sameFile,
 } from './saleClient';
@@ -194,10 +195,12 @@ function activeToken() {
 // A new verified login always gets a fresh component, even for the same mobile.
 // Login is handled by the website. This panel does not collect a code.
 export default function SaleCheckout(props) {
-  const [scope, setScope] = useState(() => ({ token: activeToken(), generation: 0 }));
+  const [scope, setScope] = useState(() => ({ token: activeToken(), renewal: renewalStatus(), generation: 0 }));
   useEffect(() => watchSession(() => {
     const token = activeToken();
-    setScope(old => old.token === token ? old : { token, generation: old.generation + 1 });
+    const renewal = renewalStatus();
+    setScope(old => old.token === token && old.renewal === renewal ? old :
+      { token, renewal, generation: old.generation + (old.token === token ? 0 : 1) });
   }), []);
   // The header can retain an old account when a second tab signs in.
   // Use only a matching display context. The API validates the separate token.
@@ -214,10 +217,11 @@ export default function SaleCheckout(props) {
     if (token || !header?.isLogin) { setSaved(null); return undefined; }
     return watchDisplay(header, setSaved);
   }, [token, header]);
-  return <OrderPanel {...props} saved={saved?.viewer === header ? saved : null} key={scope.generation + (token ? '-on' : '-off')} token={token} />;
+  return <OrderPanel {...props} renewal={scope.renewal} remembered={header?.isLogin === true} saved={saved?.viewer === header ? saved : null}
+    key={scope.generation + (token ? '-on' : '-off')} token={token} />;
 }
 
-function OrderPanel({ saved, token, count: matched, selection, rupees: fullPrice, columns, setTradeBusy }) {
+function OrderPanel({ saved, renewal, remembered, token, count: matched, selection, rupees: fullPrice, columns, setTradeBusy }) {
   const [snapshot, setSnapshot] = useState(null);
   const [format, setFormat] = useState('xlsx');
   const [wallet, setWallet] = useState(null);
@@ -252,7 +256,10 @@ function OrderPanel({ saved, token, count: matched, selection, rupees: fullPrice
   const short = hasRows && wallet && balance < rupees;
   const paused = wallet?.canBuy === false;
   const websiteOnly = !token && saved?.websiteOnly === true;
-  const blocked = websiteOnly || saved?.checking === true || busy || Boolean(review || pending) || Boolean(token && (!wallet || !historyReady || paused));
+  // The remembered profile can show a dated balance. It cannot tell us
+  // whether any of the selected records have already been purchased.
+  const checkAccount = remembered && !token && !websiteOnly;
+  const blocked = checkAccount || websiteOnly || saved?.checking === true || busy || Boolean(review || pending) || Boolean(token && (!wallet || !historyReady || paused));
   const bulk = wallet?.bulkCredits === true;
   const quote = offerPrice(pack, bulk);
   const validPack = quote !== null;
@@ -406,7 +413,10 @@ function OrderPanel({ saved, token, count: matched, selection, rupees: fullPrice
   function start(kind, ratesOpen = false) {
     if (blocked || locked.current || (kind !== 'topup' && (!hasRows || unfinished))) return;
     if (!token || activeToken() !== token) {
-      requestLogin();
+      // An expiry between rendering and a click must never open a duplicate
+      // login or repeat a payment. The next panel loads a fresh quote.
+      if (renewalStatus()) retryRenewal();
+      else if (!token) requestLogin();
       return;
     }
     setMessage('');
@@ -589,7 +599,35 @@ function OrderPanel({ saved, token, count: matched, selection, rupees: fullPrice
             (coverage.addedDetails === 1 ? ' has' : ' have') + ' new contact details.')}
           {' '}Updates are excluded from this file and price.</p>}
       </div>}
-      {!paused && hasRows && <div className="rbr-sale-price">
+      {checkAccount && renewal && <div className="rbr-ownership">
+        <div role="status">
+          {renewal === 'idle' ? <strong>Balance and previous orders</strong> :
+            renewal === 'checking' ? <strong>Checking your balance and previous orders…</strong> : <>
+            <strong>We couldn’t refresh your balance and orders.</strong>
+            <span>Check your connection and try again. You can also sign in again.</span>
+          </>}
+        </div>
+        {renewal === 'idle' && <button type="button" className="rbr-trade-outline"
+          onClick={() => retryRenewal()}>Refresh balance &amp; orders</button>}
+        {renewal === 'retry' && <>
+          <button type="button" className="rbr-trade-outline" onClick={() => retryRenewal()}>Try again</button>
+          <button type="button" className="rbr-trade-link" onClick={() => requestLogin()}>Sign in again</button>
+        </>}
+      </div>}
+      {checkAccount && !renewal && <div className="rbr-ownership">
+        <div role="status">
+          {saved?.checking ? <strong>Checking your account…</strong> : <>
+            {saved ? <strong>Available credits {balanceText(saved.units)} · Last checked {new Date(saved.checkedAt)
+              .toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</strong>
+              : <strong>Balance and previous orders</strong>}
+            <span>{hasMatches ? 'Confirm your account to see which records you own and the price for any new ones.'
+              : 'Confirm your account to see your current balance and previous downloads.'}</span>
+          </>}
+        </div>
+        {!saved?.checking && <button type="button" className="rbr-trade-outline"
+          onClick={() => requestLogin()}>Check balance &amp; orders</button>}
+      </div>}
+      {!checkAccount && !paused && hasRows && <div className="rbr-sale-price">
         <small>{returning ? 'Price for new records only' : 'Total Dataset Price'}</small>
         <div className="rbr-total-with-tax">
           <strong className="rbr-trade-price">{money(rupees)}</strong>
@@ -597,7 +635,7 @@ function OrderPanel({ saved, token, count: matched, selection, rupees: fullPrice
         </div>
         {!token && !websiteOnly && !saved && <small>Sign in to exclude records you already own.</small>}
       </div>}
-      <div className="rbr-trade-purchase">
+      {!checkAccount && <div className="rbr-trade-purchase">
         {hasRows && !paused && <div>
           {unfinished
             ? <button type="button" className="rbr-trade-primary" disabled={blocked} onClick={() => checkStatus(unfinished, true)}>
@@ -613,12 +651,7 @@ function OrderPanel({ saved, token, count: matched, selection, rupees: fullPrice
           <div className="rbr-trade-wallet">
             {token ? <small role="status" aria-atomic="true">Available credits <strong>{wallet ? balanceText(balance)
               : busy ? 'Checking…' : 'Unavailable'}</strong></small>
-              : saved?.checking ? <small role="status">Checking account…</small>
               : websiteOnly ? <small role="status">Credits and trade purchases are temporarily unavailable for this account.</small>
-              : saved ? <small role="status">Available credits <strong>{balanceText(saved.units)}</strong>
-                  {' · Last checked '}{new Date(saved.checkedAt).toLocaleString('en-IN', {
-                    day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit',
-                  })}</small>
               : <button type="button" className="rbr-trade-link" onClick={() => requestLogin()}>Log in to view credits</button>}
             {!paused && <button type="button" className="rbr-trade-mini" onClick={() => start('topup')}
               disabled={blocked}>+ Purchase Credits</button>}
@@ -633,7 +666,7 @@ function OrderPanel({ saved, token, count: matched, selection, rupees: fullPrice
             </button>}
           {!paused && !unfinished && (incremental || !previous) && short && <small className="rbr-sale-short">You need {credits(rupees - balance)} more for this file.</small>}
         </div>
-      </div>
+      </div>}
 
       {!paused && unfinished && !pending && <p className="rbr-sale-note">
         A Razorpay order for this selection is open. Resume it to check whether payment went through before paying again.
