@@ -12,7 +12,7 @@ import React, {
   useContext,
 } from "react";
 import { createPortal } from "react-dom";
-import { useNavigate } from "react-router-dom";
+import { Link as RbrTradeLink, useNavigate } from "react-router-dom";
 import { Store } from "../Store";
 import { Worker, Viewer } from "@react-pdf-viewer/core";
 import "@react-pdf-viewer/core/lib/styles/index.css";
@@ -488,6 +488,8 @@ const ReportsMobile = () => {
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [suggestItems, setSuggestItems] = useState([]);
   const [lastQuery, setLastQuery] = useState("");
+  const rbrResumeSearch = useRef(null);
+  const rbrPopupTrade = suggestOpen ? rbrTradeForIndia(lastQuery) : null;
 
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [dropdownRect, setDropdownRect] = useState({
@@ -1913,6 +1915,7 @@ const ReportsMobile = () => {
     }
 
     setLastQuery(trimmed);
+    rbrResumeSearch.current = null;
     setSearchLoading(true);
     setModalMsgNode(null);
     setSuggestOpen(false);
@@ -2001,40 +2004,52 @@ const ReportsMobile = () => {
         return;
       }
 
-      // ✅ if lambda returns hint for generic searches, show message
-      if (hint) {
-        // ✅ Search outcome tracking:
-        // A submitted search reached the generic-guidance branch.
-        // Keep the raw query only in RBR's first-party tracker; GA4 receives
-        // only the low-cardinality outcome type.
-        trackRbrFunnelEvent({
-          eventName: "search_generic_hint_shown",
-          query: trimmed,
-          extra: {
-            product_type: "search_guidance",
-          },
-          gaEventName: "rbr_search_generic_hint_shown",
-          gaParams: {
-            outcome_type: "generic_hint",
-          },
-        });
+      const continueReportSearch = async () => {
 
-        setModalTitle("Search too generic");
-        setModalMsgNode(renderGenericHint(trimmed));
-        setOpenModal(true);
+        // ✅ if lambda returns hint for generic searches, show message
+        if (hint) {
+          // ✅ Search outcome tracking:
+          // A submitted search reached the generic-guidance branch.
+          // Keep the raw query only in RBR's first-party tracker; GA4 receives
+          // only the low-cardinality outcome type.
+          trackRbrFunnelEvent({
+            eventName: "search_generic_hint_shown",
+            query: trimmed,
+            extra: {
+              product_type: "search_guidance",
+            },
+            gaEventName: "rbr_search_generic_hint_shown",
+            gaParams: {
+              outcome_type: "generic_hint",
+            },
+          });
+
+          setModalTitle("Search too generic");
+          setModalMsgNode(renderGenericHint(trimmed));
+          setOpenModal(true);
+          return;
+        }
+
+        // fallback to hard router
+        const reportSlug = resolveSlug(trimmed);
+        if (reportSlug) {
+          await goToReportBySlug(reportSlug);
+          return;
+        }
+
+        await requestNewReport(trimmed);
+        await triggerPrebook(trimmed);
+        return;
+      };
+      if (rbrTradeForIndia(trimmed)) {
+        const slug = hint ? null : resolveSlug(trimmed);
+        const title = slug ? slug.replace(/_/g, " ").replace(/\b\w/g, ch => ch.toUpperCase()) : "";
+        setSuggestItems(slug ? [{ slug, title }] : []);
+        if (!slug) rbrResumeSearch.current = continueReportSearch;
+        setSuggestOpen(true);
         return;
       }
-
-      // fallback to hard router
-      const reportSlug = resolveSlug(trimmed);
-      if (reportSlug) {
-        await goToReportBySlug(reportSlug);
-        return;
-      }
-
-      await requestNewReport(trimmed);
-      await triggerPrebook(trimmed);
-      return;
+      await continueReportSearch();
     } catch (e) {
       console.error("Error during search flow:", e);
 
@@ -3856,6 +3871,7 @@ const runSampleSearch = (query) => {
           <div className="absolute inset-0 bg-black/40 backdrop-blur-[2px]" />
           <div
             className="relative z-10 w-[92%] max-w-sm rounded-2xl shadow-2xl border border-blue-100 bg-[#EAF6FF] p-4"
+            style={rbrPopupTrade ? { maxHeight: "calc(100% - 24px)", overflowY: "auto" } : undefined}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between mb-2">
@@ -3909,11 +3925,21 @@ const runSampleSearch = (query) => {
                   </div>
                 </button>
               ))}
+              {rbrPopupTrade && <RbrTradeSuggestion href={rbrPopupTrade.href} />}
             </div>
 
             <button
               type="button"
-              onClick={() => setSuggestOpen(false)}
+              onClick={async () => {
+                setSuggestOpen(false);
+                const resume = rbrResumeSearch.current;
+                rbrResumeSearch.current = null;
+                if (resume && !suggestItems.length) {
+                  setSearchLoading(true);
+                  try { await resume(); }
+                  finally { setSearchLoading(false); }
+                }
+              }}
               className="mt-3 w-full border border-blue-100 hover:border-blue-200 bg-[#DFF1FF] hover:bg-[#D6ECFF] text-blue-900 font-semibold py-2.5 rounded-xl active:scale-[0.98] transition-all"
             >
               None of these
@@ -3924,5 +3950,131 @@ const runSampleSearch = (query) => {
     </div>
   );
 };
+
+// Use only the public filters understood by ImportExportIndia. Never forward free text.
+function tradeSuggestion(query) {
+  if (typeof query !== "string" || !query.trim()) return null;
+  const clean = query.normalize("NFKC")
+    .replace(/(?:https?:\/\/|www\.)\S+|\S+@\S+/gi, " ");
+  // Only the submitted words can enable the database link. Product matches only set filters.
+  const terms = clean.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u);
+  const imports = terms.some(word => /^import(?:er)?s?$/.test(word));
+  const exportsFound = terms.some(word => /^export(?:er)?s?$/.test(word));
+  if (!imports && !exportsFound) return null;
+  const q = clean
+    .replace(/\bU\.?\s?S\.?A?\b/g, " USA ")
+    .toLowerCase()
+    .replace(/\bu\.\s*k\b/g, " uk ").replace(/\bu\.\s*a\.\s*e\b/g, " uae ")
+    .replace(/\bu\.\s*s(?:\.\s*a)?\b/g, " usa ")
+    .replace(/\b(to|from|in|into) (?:the )?us\b/g, "$1 usa")
+    .replace(/[^a-z0-9]+/g, " ").trim();
+  const worldwide = /\b(?:overseas|foreign|international|worldwide|global|abroad|cross border)\b/.test(q);
+
+  const places = [
+    ["Malaysia", /\bmalaysia(?:n)?\b/],
+    ["Thailand", /\b(?:thailand|thai)\b/],
+    ["UAE", /\b(?:uae|united arab emirates|dubai|abu dhabi|sharjah)\b/],
+    ["United Kingdom", /\b(?:uk|united kingdom|britain|british|england|london)\b/],
+    ["United States", /\b(?:usa|united states|america|american)\b/],
+  ].filter(([, rule]) => rule.test(q));
+  const country = places.length === 1 ? places[0][0] : "";
+
+  // Direction is relative to India. Overseas importers buy Indian exports.
+  const fromIndia = /\bfrom india\b|\bindian exports?\b/.test(q);
+  const toIndia = /\b(?:into|to) india\b|\bindian importers?\b|\bimporters? in india\b/.test(q);
+  const foreignBuyer = /\b(?:foreign|overseas|international) (?:buyers?|importers?)\b/.test(q) ||
+    (places.length > 0 && /\bimporters?\b/.test(q) && !/\bfrom\b/.test(q)) ||
+    /\b(?:buyers?|importers?) (?:of .+ )?(?:in|based in) (?!india\b)/.test(q);
+  const foreignSeller = (worldwide && /\b(?:suppliers?|exporters?)\b/.test(q)) ||
+    (places.length > 0 && /\bsuppliers?\b/.test(q)) ||
+    (places.length > 0 && /\bexporters?\b/.test(q) && !/\b(?:to|for)\b/.test(q) && !/\bindian\b/.test(q));
+  const suppliers = !fromIndia && (toIndia || foreignSeller || (imports && !exportsFound && !foreignBuyer));
+
+  // Basmati is the current rice category. Do not suggest it when explicitly excluded.
+  const excludeBasmati = /\b(?:non ?|except |excluding |without |not )basmati\b/.test(q);
+  const products = [
+    ["Agricultural Inputs and Food Products", /\bagricultural inputs and food products\b/],
+    ["Cumin", /\b(?:cumin|jeera)\b/],
+    ["Fashion Jewellery", /\bfashion jewell?ery\b/],
+    ["Fresh Fruits & Vegetables", /\bfresh fruits? (?:and )?vegetables?\b/],
+    ["Gems and Jewellery", /\bgems? (?:and )?jewell?ery\b/],
+    ["Gold and Diamond Jewellery", /\bgold (?:and )?diamonds? jewell?ery\b/],
+    ["Indian Turmeric and Spice Products", /\bindian turmeric (?:and )?spice products\b/],
+    ["Precious Jewellery", /\bprecious jewell?ery\b/],
+    ["Raw and Unwrought Aluminum", /\braw (?:and )?unwrought alumini?um\b/],
+    ["Readymade Garments", /\bready ?made garments?\b/],
+  ].filter(([, rule]) => rule.test(q)).map(([label]) => label);
+  if (!excludeBasmati && /\b(?:rice|basmati)\b/.test(q)) products.push("Basmati Rice");
+  // Use the closest available category as an editable starting point.
+  const related = [
+    ["Fresh Fruits & Vegetables", /\b(?:green chill?(?:i|y|ies|is)|drumsticks?|mango(?:es|s)?|onions?|fresh fruits?|vegetables?)\b/],
+    ["Indian Turmeric and Spice Products", /\b(?:turmeric|spices|haldi)\b/],
+    ["Raw and Unwrought Aluminum", /\balumini?um\b/],
+    ["Readymade Garments", /\b(?:shirts?|garments?)\b/],
+  ].filter(([label, rule]) => !products.includes(label) && rule.test(q)).map(([label]) => label);
+  const choices = products.concat(related);
+  const product = choices.length === 1 ? choices[0] : "";
+  const filters = new URLSearchParams();
+  // Start with the directory of overseas buyers. The supplier tab has no data yet.
+  if (country) filters.set("country", country);
+  if (product) filters.set("product", product);
+  const contact = [];
+  const needs = [
+    ["phoneAvailable", "Phone", /\b(?:phone|telephone|mobile|contact) (?:nos?|numbers?)\b|\b(?:with phone|phone available)\b/],
+    ["emailAvailable", "Email", /\be ?mails?\b/],
+    ["websiteAvailable", "Website", /\bweb ?sites?\b/],
+    ["addressAvailable", "Address", /\baddress(?:es)?\b/],
+  ];
+  const contactWords = q.replace(/\be ?mails? address(?:es)?\b/g, "email")
+    .replace(/\b(phone|mobile|contact|telephone) nos?\b/g, "$1 number");
+  if (!/\b(?:without|excluding|except|no|not|or)\b/.test(contactWords)) {
+    needs.forEach(([key, label, rule]) => {
+      if (rule.test(contactWords)) {
+        filters.set(key, "1");
+        contact.push(label);
+      }
+    });
+  }
+  const scope = [product || "All products", country || "All countries", ...contact].join(" + ");
+  const params = filters.toString();
+  return {
+    href: "/imports-exports-india" + (params ? "?" + params : ""),
+    scope, suppliers,
+  };
+}
+
+function rbrTradeForIndia(query) {
+  if (typeof window === "undefined") return null;
+  const { hostname, search } = window.location;
+  if (!["rajanbusinessreports.in", "www.rajanbusinessreports.in", "localhost", "127.0.0.1", "[::1]"].includes(hostname)) return null;
+  const option = tradeSuggestion(query);
+  if (!option) return null;
+  const campaign = new URLSearchParams();
+  new URLSearchParams(search).forEach((value, name) => {
+    if (/^(utm_(source|medium|campaign|content|term|id)|gclid|gbraid|wbraid|fbclid|msclkid)$/i.test(name)) {
+      campaign.append(name, value);
+    }
+  });
+  const tags = campaign.toString();
+  if (tags) option.href += (option.href.includes("?") ? "&" : "?") + tags;
+  return option;
+}
+
+function RbrTradeSuggestion({ href }) {
+  return (
+    <RbrTradeLink
+      to={href}
+      className="w-full text-left rounded-xl border border-blue-100 bg-white/80 hover:bg-white hover:border-blue-200 hover:shadow-md active:scale-[0.99] transition-all p-3 flex items-center gap-3"
+      style={{ textDecoration: "none" }}
+    >
+      <span className="shrink-0 h-8 w-8 rounded-lg bg-blue-50 flex items-center justify-center" aria-hidden="true">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#1d59c7" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4M12 3v12m-5-5 5 5 5-5" />
+        </svg>
+      </span>
+      <span className="min-w-0 flex-1 text-sm font-semibold text-blue-800">Download Import &amp; Export Database</span>
+    </RbrTradeLink>
+  );
+}
 
 export default ReportsMobile;
