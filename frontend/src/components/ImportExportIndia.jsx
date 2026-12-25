@@ -100,8 +100,8 @@ export async function liveSearch(selection, signal) {
   });
   if (!response.ok) {
     const message = response.status === 429
-      ? 'Too many requests. Please wait a moment and search again.'
-      : 'Live search is temporarily unavailable. Please try again.';
+      ? 'Too many requests. Please wait a moment.'
+      : 'Live search is temporarily unavailable.';
     const error = new Error(message);
     error.publicMessage = message;
     throw error;
@@ -295,52 +295,79 @@ function ShareSearch({ url }) {
 }
 
 const records = value => fmt(value) + (value === 1 ? ' matching record' : ' matching records');
+const FILTER_DELAY_MS = 350;
+const MIN_SEARCH_INTERVAL_MS = 500;
 
 export default function ImportExportIndia() {
   const [tradeBusy, setTradeBusy] = useState(false);
   const [selection, setSelection] = useState(INITIAL);
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(true);
-  const [error, setError] = useState('');
-  const [dirty, setDirty] = useState(false);
+  const [error, setError] = useState(null);
+  const preview = useRef(null);
+  const [loadingHeight, setLoadingHeight] = useState(160);
+  const currentFilters = useRef(INITIAL);
+  const scheduled = useRef(null);
+  const nextAllowed = useRef(0);
   const active = useRef(null);
   const address = useRef(null);
   const revision = useRef(0);
 
   const cancel = useCallback(() => {
     revision.current += 1;
-    if (active.current) active.current.abort();
-    active.current = null;
+    clearTimeout(scheduled.current);
+    scheduled.current = null;
+    if (active.current) {
+      clearTimeout(active.current.timeout);
+      active.current.controller.abort();
+      active.current = null;
+    }
   }, []);
 
-  const run = useCallback(async next => {
+  const run = useCallback((next, delay = 0) => {
+    // Clear the previous quote immediately, even when the request will wait.
     cancel();
     const id = revision.current;
-    const controller = new AbortController();
-    active.current = controller;
+    currentFilters.current = next;
+    // Keep the filter controls steady when the old preview disappears.
+    if (preview.current) setLoadingHeight(Math.min(preview.current.offsetHeight, 560));
+    setSelection(next);
     setBusy(true);
     setResult(null);
-    setError('');
-    setDirty(false);
+    setError(null);
     syncAddress(next);
     address.current = window.location.search;
-    const timeout = setTimeout(() => controller.abort(), 25000);
-    try {
-      const data = await liveSearch(next, controller.signal);
-      if (revision.current === id) setResult(data);
-    } catch (err) {
-      if (revision.current === id) {
-        setError(err.name === 'AbortError'
-          ? 'Search timed out. Please try again.'
-          : err.publicMessage || 'Unable to load the database. Please try again.');
-      }
-    } finally {
-      clearTimeout(timeout);
-      if (revision.current === id) {
-        active.current = null;
-        setBusy(false);
+
+    async function search() {
+      if (revision.current !== id) return;
+      scheduled.current = null;
+      nextAllowed.current = performance.now() + MIN_SEARCH_INTERVAL_MS;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 25000);
+      active.current = { controller, timeout };
+      try {
+        const data = await liveSearch(next, controller.signal);
+        if (revision.current === id) setResult(data);
+      } catch (err) {
+        if (revision.current === id) {
+          const message = err.name === 'AbortError'
+            ? 'Search timed out.'
+            : err.publicMessage || 'Unable to load the results.';
+          setError({ message, retryable: true });
+        }
+      } finally {
+        clearTimeout(timeout);
+        if (revision.current === id) {
+          active.current = null;
+          setBusy(false);
+        }
       }
     }
+
+    // Combine quick edits and space out requests from this tab.
+    const wait = Math.max(delay, Math.ceil(nextAllowed.current - performance.now()));
+    if (wait > 0) scheduled.current = setTimeout(search, wait);
+    else search();
   }, [cancel]);
 
   useEffect(() => pageMetadata(), []);
@@ -351,14 +378,13 @@ export default function ImportExportIndia() {
       const initial = readFilters(address.current);
       if (!initial) {
         cancel();
+        currentFilters.current = INITIAL;
         setSelection(INITIAL);
         setResult(null);
         setBusy(false);
-        setDirty(false);
-        setError('This link includes an unavailable filter. Choose a product or country and search again.');
+        setError({ message: 'This link includes an unavailable filter. Choose another filter or use Clear filters.' });
         return;
       }
-      setSelection(initial);
       run(initial);
     }
     // Avoid a second request on a development Strict Mode trial mount.
@@ -375,22 +401,16 @@ export default function ImportExportIndia() {
     };
   }, [run, cancel]);
 
-  function change(key, value) {
-    cancel();
-    setSelection(previous => ({ ...previous, [key]: value }));
-    setResult(null);
-    setError('');
-    setBusy(false);
-    setDirty(true);
+  function apply(next, delay = 0) {
+    if (!tradeBusy) run(next, delay);
   }
 
-  function apply(next) {
-    setSelection(next);
-    run(next);
+  function change(key, value) {
+    apply({ ...currentFilters.current, [key]: value }, FILTER_DELAY_MS);
   }
 
   function clear() {
-    apply({ ...INITIAL, tradeType: selection.tradeType });
+    apply({ ...INITIAL, tradeType: currentFilters.current.tradeType });
   }
 
   const count = result ? result.totalCount : null;
@@ -412,13 +432,13 @@ export default function ImportExportIndia() {
           {['EXPORTS', 'IMPORTS'].map(trade => (
             <button key={trade} type="button" aria-pressed={selection.tradeType === trade}
               disabled={tradeBusy} onClick={() => {
-                if (trade !== selection.tradeType) apply({ ...selection, tradeType: trade });
+                if (trade !== currentFilters.current.tradeType) apply({ ...currentFilters.current, tradeType: trade });
               }}>
               {trade === 'EXPORTS' ? 'Exports' : 'Imports'}
             </button>
           ))}
         </div>
-        <form onSubmit={event => { event.preventDefault(); if (!busy && !tradeBusy) run(selection); }}>
+        <div>
           <div className="rbr-trade-filters rbr-trade-company-filters">
             <label>Product
               <select disabled={tradeBusy} value={selection.product} onChange={event => change('product', event.target.value)}>
@@ -446,23 +466,29 @@ export default function ImportExportIndia() {
             </div>
           </fieldset>
           <div className="rbr-trade-actions rbr-trade-search-actions">
-            <small>Only records with all selected details will appear.</small>
-            <button type="button" className="rbr-trade-link" disabled={tradeBusy || busy} onClick={clear}>Clear filters</button>
-            <button type="submit" className="rbr-trade-primary" disabled={busy || tradeBusy}>
-              {busy ? 'Searching…' : 'Search database'}
-            </button>
+            <small>Results update automatically. Each match includes every selected contact detail.</small>
+            <button type="button" className="rbr-trade-link" disabled={tradeBusy} onClick={clear}>Clear filters</button>
           </div>
-        </form>
+        </div>
       </section>
 
       <div role="status" aria-atomic="true">
-        {busy && <p className="rbr-trade-muted">Searching the database…</p>}
-        {dirty && <p className="rbr-trade-muted">Select Search database to apply your new filters.</p>}
-        {error && <p className="rbr-trade-error">{error}</p>}
+        {busy && <div className="rbr-trade-card" style={{ minHeight: loadingHeight }}>
+          <h2>Updating results…</h2>
+          <div aria-hidden="true" style={{
+            height: Math.max(60, loadingHeight - 86),
+            background: 'repeating-linear-gradient(#f2f5f9 0 16px, transparent 16px 36px)',
+          }} />
+        </div>}
+        {error && <p className="rbr-trade-error">
+          {error.message}{' '}
+          {error.retryable && <button type="button" className="rbr-trade-link" disabled={tradeBusy}
+            onClick={() => apply(currentFilters.current)}>Try again</button>}
+        </p>}
         {result && <span className="rbr-trade-sr">{records(count)}</span>}
       </div>
 
-      {result && <section className="rbr-trade-card" aria-labelledby="rbr-trade-matches">
+      {result && <section ref={preview} className="rbr-trade-card" aria-labelledby="rbr-trade-matches">
         <div className="rbr-trade-heading rbr-trade-results">
           <h2 id="rbr-trade-matches">{records(count)}</h2>
           {count > 0 && <div className="rbr-trade-results-actions">
